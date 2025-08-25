@@ -1,0 +1,6 @@
+timestamp,inst,seed,stage,time_s,grid_mm,rot_set,K,method,util_pct,path_mm,pierces,cuts_mm,placed,attempted,cpu_s
+2025-08-25T01:23:46.161206+00:00,demo.svg,18,raster,0.002263,0.5,0;90,5,BLF+seeds,5.47,,,,5,5,
+2025-08-25T01:23:46.161206+00:00,demo.svg,11,raster,0.002280,0.5,0;90,5,BLF+seeds,5.47,,,,5,5,
+2025-08-25T01:23:46.161206+00:00,demo.svg,16,raster,0.002295,0.5,0;90,5,BLF+seeds,5.47,,,,5,5,
+2025-08-25T01:23:46.161206+00:00,demo.svg,14,raster,0.002307,0.5,0;90,5,BLF+seeds,5.47,,,,5,5,
+2025-08-25T01:23:46.161206+00:00,demo.svg,7,raster,0.002445,0.5,0;90,5,BLF+seeds,5.47,,,,5,5,
