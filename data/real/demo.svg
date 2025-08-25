@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="260mm" height="160mm" viewBox="0 0 260 160">
+  <g id="remnant">
+    <polygon points="0,0 260,0 260,40 240,40 240,80 260,80 260,160 180,160 180,120 120,120 120,160 0,160"/>
+  </g>
+  <g id="parts">
+    <rect x="5" y="5" width="35" height="25"/>
+    <rect x="45" y="5" width="28" height="20"/>
+    <polygon points="0,0 16,0 20,10 8,18 0,12"/>
+    <polygon points="0,0 18,0 18,12 0,12"/>
+    <polygon points="0,0 12,0 12,15 0,15"/>
+  </g>
+</svg>
