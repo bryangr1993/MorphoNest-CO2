@@ -1,0 +1,10 @@
+# Entorno y temporales
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.egg-info/
+.DS_Store
+
+# (Mantenemos results/ y figures/ en el repo; no ignorar sus CSV/PNG)

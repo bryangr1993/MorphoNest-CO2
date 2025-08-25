@@ -1,0 +1,11 @@
+{
+  "project": "MorphoNest-CO2",
+  "version": "0.1.0",
+  "seeds": [42, 1337, 2025],
+  "defaults": {
+    "grid_mm": 0.5,
+    "rot_set": [0, 90],
+    "K": 5,
+    "seeds": 30
+  }
+}
