@@ -2,6 +2,8 @@
 import os, time, math, copy
 from typing import List, Tuple, Any
 import pyclipper as pc
+from placement_helpers import _pl_read, _pl_make_like, normalize_placements, normalize_placements_loose
+
 
 # --- util bool env ---
 def _env_bool(name: str, default: bool=False) -> bool:
@@ -12,38 +14,6 @@ def _env_bool(name: str, default: bool=False) -> bool:
 
 CLIP_S = int(os.getenv("MN_CLIP_SCALE", "10000"))  # antes usábamos 100000
 MOVE_EPS = 1e-6
-
-
-# --- placements helpers (fallback) ---
-try:
-    from refine_demo import _pl_read, _pl_make_like
-except Exception:
-    def _pl_read(p):
-        if isinstance(p, dict):
-            i = int(p.get('idx', p.get('id', p.get('i', 0))))
-            r = float(p.get('rot', p.get('rotation_deg', 0.0)) or 0.0)
-            x = float(p.get('x_mm', p.get('x', 0.0)))
-            y = float(p.get('y_mm', p.get('y', 0.0)))
-            return i, r, x, y
-        i = int(getattr(p, 'idx', getattr(p, 'id', getattr(p, 'i', 0))))
-        r = float(getattr(p, 'rot', getattr(p, 'rotation_deg', 0.0)) or 0.0)
-        x = float(getattr(p, 'x_mm', getattr(p, 'x', 0.0)))
-        y = float(getattr(p, 'y_mm', getattr(p, 'y', 0.0)))
-        return i, r, x, y
-    def _pl_make_like(sample, x_mm, y_mm):
-        if isinstance(sample, dict):
-            q = dict(sample); q['x_mm']=float(x_mm); q['y_mm']=float(y_mm); return q
-        q = copy.copy(sample)
-        try:
-            if hasattr(q,'x_mm'): q.x_mm=float(x_mm)
-            elif hasattr(q,'x'):   q.x=float(x_mm)
-            else: setattr(q,'x_mm',float(x_mm))
-            if hasattr(q,'y_mm'): q.y_mm=float(y_mm)
-            elif hasattr(q,'y'):   q.y=float(y_mm)
-            else: setattr(q,'y_mm',float(y_mm))
-        except Exception:
-            q={'like':type(sample).__name__,'x_mm':float(x_mm),'y_mm':float(y_mm)}
-        return q
 
 # --- parts normalization ---
 def _to_float(v):
@@ -103,6 +73,19 @@ def _shift_poly(P, dx, dy): return [(x+dx,y+dy) for (x,y) in P]
 def _bbox(P):
     xs=[x for x,_ in P]; ys=[y for _,y in P]
     return min(xs),min(ys),max(xs),max(ys)
+
+def _poly_area(P):
+    """Área absoluta de un polígono en mm² (shoelace)."""
+    s = 0.0
+    n = len(P)
+    if n < 3:
+        return 0.0
+    for i in range(n):
+        x1, y1 = P[i]
+        x2, y2 = P[(i + 1) % n]
+        s += x1 * y2 - x2 * y1
+    return abs(s) * 0.5
+
 def _aabb(P):
     xs=[x for x,_ in P]; ys=[y for _,y in P]
     return (min(xs), min(ys), max(xs), max(ys))
@@ -181,62 +164,102 @@ def _all_valid(remnant, parts, placements, S=CLIP_S):
     # devuelve áreas en mm²
     return ok, outA/(S*S), ovA/(S*S), bad
 
-
 def _final_sanitize_strict(remnant, parts, placements, anchor="TL",
                            grid_mm=1.0, max_tries=None, allow_drop=True):
     """
     Garantiza inside && !overlap. Si no puede arreglar, opcionalmente
-    deja piezas fuera de la solución (unplaced) en orden estable.
+    descarta piezas (allow_drop) sin romper el resto.
+    Blindajes clave:
+      - Normaliza al entrar y ANTES de cada lectura.
+      - Nunca itera sobre entries None (si se marcan para dropear).
     """
     if max_tries is None:
-        max_tries = int(os.getenv("MN_SAN_MAX_TRIES", "8"))
-    pl=[copy.deepcopy(p) for p in placements]
+        max_tries = int(os.getenv("MN_SAN_MAX_TRIES", "80"))
+
+    # normaliza la lista al entrar
+    pl = normalize_placements_loose(placements)
+    dropped = []
+
     # vector de retroceso según ancla
     g = {"TL":(-1.0,-1.0), "TR":(1.0,-1.0), "BL":(-1.0,1.0), "BR":(1.0,1.0)}
-    gx, gy = g.get(anchor, (-1.0, -1.0))
+    gx, gy = g.get(anchor.upper(), (-1.0, -1.0))
+
     for _ in range(max_tries):
+        # evita None “rezagados” de ciclos previos
+        pl = [p for p in pl if p is not None]
+        pl = normalize_placements_loose(pl)
+
         ok, outA, ovA, bad = _all_valid(remnant, parts, pl)
-        if ok: return pl, []
-        if not bad: break
-        # intenta retroceder piezas "malas" en pasos decrecientes
+        if ok:
+            return pl, dropped
+        if not bad:
+            break
+
         step = max(grid_mm, 0.5)
-        moved=False
+        moved = False
+
         for k in sorted(bad):
-            idx, rot, x, y = _pl_read(pl[k])
+            # si índice quedó fuera de rango tras filtrados, salta
+            if k < 0 or k >= len(pl):
+                continue
+            # si ya fue marcado None por un k anterior en este mismo ciclo, salta
+            if pl[k] is None:
+                continue
+
+            # lectura robusta
+            try:
+                idx, rot, x, y = _pl_read(pl[k])
+            except Exception:
+                # rescata normalizando toda la lista y reintenta
+                pl = normalize_placements_loose([p for p in pl if p is not None])
+                if k >= len(pl) or pl[k] is None:
+                    continue
+                idx, rot, x, y = _pl_read(pl[k])
+
             Prot = _rot_poly(parts[idx], rot)
-            # probar unos cuantos pequeños retrocesos
-            found=False
-            for t in range(1,6):
-                dx = -gx * step * (1.0/t)
-                dy = -gy * step * (1.0/t)
-                cand = _shift_poly(Prot, x+dx, y+dy)
-                # vecinos
-                neigh=[]
-                for j in range(len(pl)):
-                    if j==k: continue
-                    ii, rr, xx, yy = _pl_read(pl[j])
-                    neigh.append(_shift_poly(_rot_poly(parts[ii], rr), xx, yy))
+
+            # vecinos: ignorar None y el propio k
+            neigh = []
+            for j in range(len(pl)):
+                if j == k or pl[j] is None:
+                    continue
+                ii, rr, xx, yy = _pl_read(pl[j])
+                neigh.append(_shift_poly(_rot_poly(parts[ii], rr), xx, yy))
+
+            # probar pequeños retrocesos (no introduce solapes)
+            found = False
+            for t in range(1, 6):
+                dx = -gx * step * (1.0 / t)
+                dy = -gy * step * (1.0 / t)
+                cand = _shift_poly(Prot, x + dx, y + dy)
                 inside, overlap = _inside_and_overlap(remnant, cand, neigh)
                 if inside and not overlap:
-                    pl[k] = _pl_make_like(pl[k], x+dx, y+dy)
-                    found=True; moved=True; break
+                    pl[k] = _pl_make_like(pl[k], x + dx, y + dy)
+                    found = True
+                    moved = True
+                    break
+
             if not found and allow_drop:
-                # quita la pieza de la solución
+                # marca para dropear sin romper los bucles
+                dropped.append(pl[k])
                 pl[k] = None
-                moved=True
+                moved = True
+
+        # limpia None generados en esta pasada
         pl = [p for p in pl if p is not None]
-        if not moved: break
-    # verificación final
+
+        if not moved:
+            break
+
+    # verificación final y, si allow_drop, quita conflictivas residuales
+    pl = [p for p in pl if p is not None]
+    pl = normalize_placements_loose(pl)
     ok, outA, ovA, bad = _all_valid(remnant, parts, pl)
-    if not ok and allow_drop:
-        # última barrida: elimina las conflictivas restantes
-        keep=[]
-        for i,p in enumerate(pl):
-            if i in bad: continue
-            keep.append(p)
-        pl=keep
-        ok, outA, ovA, _ = _all_valid(remnant, parts, pl)
-    return pl, []
+    if (not ok) and allow_drop and bad:
+        keep = [p for i, p in enumerate(pl) if i not in bad and p is not None]
+        pl = normalize_placements_loose(keep)
+
+    return pl, dropped
 
 
 def _inside_and_overlap(remnant, moveP, neighs, S=CLIP_S):
@@ -398,10 +421,12 @@ def vector_compact_dl(remnant, parts, placements, step_mm=1.0, passes=2, tol=0.0
 
     t1 = time.time()
     t_budget = float(os.getenv("MN_COMPACT_TIME_S","6"))
-    gm = max(0.5, float(grid_mm))  # Add normalization at start
+    gm = max(0.5, float(grid_mm))
+
     xs=[p[0] for p in remnant]; ys=[p[1] for p in remnant]
     X0,X1=min(xs),max(xs); Y0,Y1=min(ys),max(ys)
     anchor = os.getenv("MN_ANCHOR", "TL").upper()  # 'TL','TR','BL','BR'
+
     def clamp_xy(x,y,Prot,k=None):
         b=_bbox(Prot); w=b[2]-b[0]; h=b[3]-b[1]
         x=min(max(x, X0-b[0]), X1-w-b[0])
@@ -409,41 +434,41 @@ def vector_compact_dl(remnant, parts, placements, step_mm=1.0, passes=2, tol=0.0
             xmin,xmax=x_bounds[k]; x=min(max(x, xmin), xmax)
         y=min(max(y, Y0-b[1]), Y1-h-b[1])
         return x,y
+
     def neigh_polys(k, pls):
         out=[]
         for j in range(len(pls)):
-            if j==k: continue
+            if j == k or pls[j] is None:  # Skip self and None entries
+                continue
             ii, rr, xx, yy = _pl_read(pls[j])
             out.append(_shift_poly(_rot_poly(parts[ii], rr), xx, yy))
         return out
+
     def better(bx,by, tx,ty):
-        if anchor in ("TL","TR"):  # preferimos y grande (arriba)
+        if anchor in ("TL","TR"):
             if ty > by + 1e-9: return True
             if abs(ty-by) < 1e-9:
                 return (tx < bx - 1e-9) if anchor=="TL" else (tx > bx + 1e-9)
             return False
-        else:  # BL,BR: preferimos y pequeño (abajo)
+        else:
             if ty < by - 1e-9: return True
             if abs(ty-by) < 1e-9:
                 return (tx < bx - 1e-9) if anchor=="BL" else (tx > bx + 1e-9)
             return False
+
     pl=[copy.deepcopy(p) for p in placements]
     order=sorted(range(len(pl)), key=lambda k:_pl_read(pl[k])[3], reverse=True)
-    # pl normalizado:
-    all_polys = []
-    for j in range(len(pl)):
-        ii, rr, xx, yy = _pl_read(pl[j])
-        all_polys.append(_shift_poly(_rot_poly(parts[ii], rr), xx, yy))
+
     for _ in range(max(1,int(passes))):
         moved=False
         for k in order:
-            # time guard
             if (time.time() - t1) > t_budget:
                 return pl
+
             idx,rot0,x0,y0=_pl_read(pl[k]); best=None
-            # candidatas de rotación para refino (respeta restricciones, añade micro si procede)
             rots = _search_rots_for_refine(idx, allowed_per_piece, current_rot=rot0,
-                                global_fallback=global_rots)
+                                           global_fallback=global_rots)
+
             for rot in rots:
                 Prot=_rot_poly(parts[idx], rot)
                 cx,cy=clamp_xy(x0,y0,Prot,k)
@@ -459,6 +484,7 @@ def vector_compact_dl(remnant, parts, placements, step_mm=1.0, passes=2, tol=0.0
                         if found: break
                     if not found: 
                         continue
+
                 bx,by=cx,cy; step=float(step_mm)
                 budget = int(os.getenv("MN_COMPACT_STEPS","160"))
                 steps = 0
@@ -466,11 +492,11 @@ def vector_compact_dl(remnant, parts, placements, step_mm=1.0, passes=2, tol=0.0
                     if (time.time() - t1) > t_budget:
                         return pl
                     improved=False
-                    if os.getenv("MN_ANCHOR","TL").upper()=="TL":
+                    if anchor=="TL":
                         moves=((0,+step),(-step,0),(-step,+step))
-                    elif os.getenv("MN_ANCHOR","TL").upper()=="TR":
+                    elif anchor=="TR":
                         moves=((0,+step),(+step,0),(+step,+step))
-                    elif os.getenv("MN_ANCHOR","TL").upper()=="BL":
+                    elif anchor=="BL":
                         moves=((0,-step),(-step,0),(-step,-step))
                     else:
                         moves=((0,-step),(+step,0),(+step,-step))
@@ -485,22 +511,21 @@ def vector_compact_dl(remnant, parts, placements, step_mm=1.0, passes=2, tol=0.0
                     steps += 1
                     if not improved:
                         step*=0.5
-                # Criterio de puntuación: ↑ y luego ← (o según ancla)
-                anch=os.getenv("MN_ANCHOR","TL").upper()
-                if anch in ("TL","TR"):
-                    score = (-by, bx if anch=="TL" else -bx)
+
+                # puntuación según ancla
+                if anchor in ("TL","TR"):
+                    score = (-by, bx if anchor=="TL" else -bx)
                 else:
-                    score = (by, bx if anch=="BL" else -bx)
+                    score = (by, bx if anchor=="BL" else -bx)
                 if (best is None) or (score<best[0]): 
                     best=(score,rot,bx,by)
 
             if best is not None:
-                # best=(score, rot, bx, by)
                 _, brot, bx, by = best
                 Prot = _rot_poly(parts[idx], brot)
                 cand = _shift_poly(Prot, bx, by)
 
-                # Revalida contra TODAS las piezas usando el estado ACTUAL de pl (no all_polys)
+                # REVALIDACIÓN GLOBAL (todas las piezas), clave para eliminar solapes residuales
                 full_neigh = []
                 for j in range(len(pl)):
                     if j == k: continue
@@ -508,31 +533,24 @@ def vector_compact_dl(remnant, parts, placements, step_mm=1.0, passes=2, tol=0.0
                     full_neigh.append(_shift_poly(_rot_poly(parts[ii], rr), xx, yy))
                 ok_final, ov_final = _inside_and_overlap(remnant, cand, full_neigh)
                 if tracer:
-                    # polígono actual antes del movimiento (fiable)
                     ii0, rr0, xx0, yy0 = _pl_read(pl[k])
                     P_cur = _shift_poly(_rot_poly(parts[ii0], rr0), xx0, yy0)
                     tracer.move("vector_compact", k, P_cur, cand, ok_final and not ov_final, 0.0, 0.0)
 
                 if ok_final and not ov_final:
-                    # aplica posición y rotación
                     pl[k] = _pl_make_like(pl[k], bx, by)
-                    if isinstance(pl[k], dict):
-                        pl[k]['rot'] = brot
+                    if isinstance(pl[k], dict): pl[k]['rot']=brot
                     else:
-                        try: setattr(pl[k], 'rot', brot)
+                        try: setattr(pl[k],'rot',brot)
                         except Exception: pass
                     moved = True
-        
-        # cinturón de seguridad al final de cada pasada global
-        pl = _enforce_valid(remnant, parts, pl, grid_mm=gm)  # Use normalized gm
-        # re-sincroniza all_polys con el estado actual
-        all_polys = []
-        for j in range(len(pl)):
-            ii, rr, xx, yy = _pl_read(pl[j])
-            all_polys.append(_shift_poly(_rot_poly(parts[ii], rr), xx, yy))
+
+        # cinturón de seguridad por pasada
+        pl = _enforce_valid(remnant, parts, pl, grid_mm=gm)
 
         if not moved: break
     return pl
+
 
 # --- edge snap (paralelo) ---
 def _seg_angle(p,q): return math.atan2(q[1]-p[1], q[0]-p[0])
@@ -561,14 +579,12 @@ def _orth_dist_to_line(p,q,r):
     nlen=(nx*nx+ny*ny)**0.5
     if nlen<1e-12: return 0.0
     return ((r[0]-p[0])*nx+(r[1]-p[1])*ny)/nlen
+
 def snap_to_common_edges(remnant, parts, pl, ang_eps=0.5*math.pi/180.0, snap_dist=0.35, min_gain=0.5, passes=2, tracer=None):
-    """
-    Alinea bordes casi paralelos si hay solape proyectado >= min_gain y distancia ortogonal <= snap_dist.
-    Robusto: antes de confirmar el snap revalida contra TODOS los vecinos (no solo los filtrados).
-    """
-    if not pl: 
+    if not pl:
         return pl
-    # precompute polígonos actuales de todas las piezas
+
+    # precompute polígonos
     all_polys = []
     for j in range(len(pl)):
         ii, rr, xx, yy = _pl_read(pl[j])
@@ -586,12 +602,11 @@ def snap_to_common_edges(remnant, parts, pl, ang_eps=0.5*math.pi/180.0, snap_dis
             P = all_polys[k]
             bP = _bbox(P)
 
-            # Filtra vecinos “cercanos” por AABB para generar candidatos (rápido)
+            # vecinos cercanos por AABB
             pad = max(snap_dist * 2.0, 1.0)
             neigh_idx = []
             for j in range(len(pl)):
-                if j == k: 
-                    continue
+                if j == k: continue
                 bQ = _bbox(all_polys[j])
                 if not (bQ[0] > bP[2] + pad or bQ[2] < bP[0] - pad or
                         bQ[1] > bP[3] + pad or bQ[3] < bP[1] - pad):
@@ -601,7 +616,7 @@ def snap_to_common_edges(remnant, parts, pl, ang_eps=0.5*math.pi/180.0, snap_dis
             neigh_idx = neigh_idx[:max_neigh]
             neigh = [all_polys[j] for j in neigh_idx]
 
-            # Genera candidatos con el conjunto filtrado
+            # candidatos con filtrados
             best = None
             EP = [(P[i], P[(i+1) % len(P)]) for i in range(len(P))]
             for j in neigh_idx:
@@ -634,24 +649,20 @@ def snap_to_common_edges(remnant, parts, pl, ang_eps=0.5*math.pi/180.0, snap_dis
                                 continue
                             dx = (dist * (-nx)) / nlen
                             dy = (dist * (-ny)) / nlen
-                            sc = abs(dist)  # menor desplazamiento = mejor
-                            # Guarda mejor candidato (todavía no confirmes)
+                            sc = abs(dist)
                             if (best is None) or (sc < best[0]):
                                 best = (sc, dx, dy)
                     if pairs > max_pairs: 
                         break
 
             if best is not None:
-                # Candidato hallado con vecinos filtrados -> revalida contra TODOS los vecinos antes de aplicar
                 _, dx, dy = best
                 cand = [(px + dx, py + dy) for (px, py) in P]
                 full_neigh = [all_polys[j] for j in range(len(pl)) if j != k]
                 ok_final, ov_final = _inside_and_overlap(remnant, cand, full_neigh)
                 if tracer:
                     tracer.move("snap", k, P, cand, ok_final and not ov_final, 0.0, 0.0)
-
                 if ok_final and not ov_final:
-                    # Confirmar move
                     pl[k] = _pl_make_like(pl[k], x + dx, y + dy)
                     all_polys[k] = cand
                     moved = True
@@ -727,65 +738,98 @@ def _final_sanitize(remnant, parts, placements, x_bounds=None, grid_mm=1.0):
     return pl
 
 def stripe_pack_in_band(remnant, parts, placements, grid_mm=1.0, allowed_per_piece=None):
-    xs=[p[0] for p in remnant]; ys=[p[1] for p in remnant]
-    x0,x1=min(xs),max(xs); y0,y1=min(ys),max(ys)
-    W=x1-x0; H=y1-y0
-    S=int(float(os.getenv("MN_STRIPES", os.getenv("MN_BAND_MIN_COLS","3")))); S=max(1,S)
-    sw=W/float(S)
-    pack_up = os.getenv("MN_PACK_UP","1")=="1"  # <<< clave
+    xs = [p[0] for p in remnant]; ys = [p[1] for p in remnant]
+    x0, x1 = min(xs), max(xs); y0, y1 = min(ys), max(ys)
+    W = x1 - x0
 
-    def _aabb_wh(P):
-        b=_bbox(P); return (b[2]-b[0], b[3]-b[1])
+    S = int(float(os.getenv("MN_STRIPES", os.getenv("MN_BAND_MIN_COLS", "3"))))
+    S = max(1, S)
+    sw = W / float(S)
+    pack_up = (os.getenv("MN_PACK_UP", "1") == "1")
+
+    def _aabb_wh(P): b=_bbox(P); return (b[2]-b[0], b[3]-b[1])
+
+    def _pick_rot_for_pack(idx):
+        rots = _pack_rots_for_item(idx, allowed_per_piece)
+        best=None
+        for r in rots:
+            Pr = _rot_poly(parts[idx], r); w,h=_aabb_wh(Pr); sc=(w,h)
+            if (best is None) or (sc<best[0]): best=(sc,r,w,h,Pr)
+        return best[1], best[2], best[3], best[4]
+
+    placed_polys_by_s = [[] for _ in range(S)]
+    fill = [ (y1 if pack_up else y0) ] * S
 
     items=[]
-    for k,p in enumerate(placements):
-        idx,rot,_,_=_pl_read(p)
-        best=None
-        cand_rots = _pack_rots_for_item(idx, allowed_per_piece)
-        for r in cand_rots:
-            Pr=_rot_poly(parts[idx], r)
-            b=_bbox(Pr); w,h=b[2]-b[0], b[3]-b[1]
-            sc=(w,h)  # preferimos caber en franja: minimiza ancho; si empata, alto
-            if (best is None) or (sc<best[0]): best=(sc,r,w,h)
-        items.append((k,idx,best[1],best[2],best[3]))
-
-    # “fill” por franja: si pack_up, empezamos en y1 y restamos; si no, sumamos desde y0
-    fill = [ (y1 if pack_up else y0) ]*S
+    for k, p in enumerate(placements):
+        idx, _, _, _ = _pl_read(p)
+        rot, w, h, Prot = _pick_rot_for_pack(idx)
+        items.append((k, idx, rot, w, h, Prot))
+    items.sort(key=lambda t: (-t[4], -t[3]))
 
     placed=[]; x_bounds={}; assign={}
-    for (k,idx,rot,w,h) in sorted(items, key=lambda t:(-t[4], -t[3])):  # alto→bajo
+    step = max(0.5, float(grid_mm))
+    for (k, idx, rot, w, h, Prot) in items:
         cand=[]
         for s in range(S):
-            xl=x0+s*sw; xr=xl+sw
-            if w<=sw+1e-9:
-                if pack_up and (fill[s]-h>=y0-1e-9):   cand.append((fill[s], s, xl, xr))
-                if (not pack_up) and (fill[s]+h<=y1+1e-9): cand.append((fill[s], s, xl, xr))
+            xl = x0 + s*sw; xr = xl + sw
+            if w <= sw + 1e-9:
+                head = (fill[s] if pack_up else (y1 - fill[s]))
+                cand.append((head, s, xl, xr))
         if not cand:
-            s = (max(range(S), key=lambda i: fill[i]) if pack_up
-                 else min(range(S), key=lambda i: fill[i]))
-            xl=x0+s*sw; xr=xl+sw
+            s = max(range(S), key=lambda i: (fill[i] if pack_up else (y1 - fill[i])))
+            xl = x0 + s*sw; xr = xl + sw
         else:
-            # best-fit por menor “headroom”
-            _,s,xl,xr = (max(cand) if pack_up else min(cand))
-        if pack_up:
-            py = max(y0, fill[s]-h); fill[s] = py  # bajar desde el techo
-        else:
-            py = min(fill[s], y1-h); fill[s] = py + h  # subir desde la base
+            head, s, xl, xr = (max(cand) if pack_up else min(cand))
+
         px = xl
-        xmin_cell, xmax_cell = xl, max(xl, xr - w)
-        x_bounds[k]=(xmin_cell, xmax_cell)
-        base=placements[k]
-        q=_pl_make_like(base, px, py)
-        if isinstance(q,dict): q['rot']=rot
+        py0 = max(y0, fill[s] - h) if pack_up else min(fill[s], y1 - h)
+
+        ok_place=False; tries=0
+        max_tries = 1 + int(max(5.0, (y1 - y0) / step))
+        cur_y = py0
+        while tries < max_tries:
+            bx0,by0,bx1,by1 = _bbox(Prot); wP=bx1-bx0; hP=by1-by0
+            tx = min(max(px, x0 - bx0), x1 - wP - bx0)
+            ty = min(max(cur_y, y0 - by0), y1 - hP - by0)
+            candP = _shift_poly(Prot, tx, ty)
+            neigh = placed_polys_by_s[s]
+            inside, overlap = _inside_and_overlap(remnant, candP, neigh)
+            if inside and not overlap:
+                px, py = tx, ty; ok_place=True; break
+            cur_y = (cur_y - step) if pack_up else (cur_y + step)
+            tries += 1
+
+        if not ok_place:
+            bx0,by0,bx1,by1 = _bbox(Prot); wP=bx1-bx0; hP=by1-by0
+            px = min(max(px, x0 - bx0), x1 - wP - bx0)
+            py = min(max(py0, y0 - by0), y1 - hP - by0)
+            candP = _shift_poly(Prot, px, py)
+
+        if pack_up:  fill[s] = min(fill[s], py)
+        else:        fill[s] = max(fill[s], py + h)
+
+        xmin_cell, xmax_cell = x0 + s*sw, max(x0 + s*sw, x0 + s*sw + sw - w)
+        x_bounds[k] = (xmin_cell, xmax_cell)
+
+        base = placements[k]
+        q = _pl_make_like(base, px, py)
+        if isinstance(q, dict): q['rot'] = rot
         else:
             try: setattr(q,'rot',rot)
             except Exception: pass
-        assign[k]=s
-        placed.append((k,q))
+
+        placed.append((k, q))
+        assign[k] = s
+        placed_polys_by_s[s].append(candP)
 
     placed.sort(key=lambda t:t[0])
-    out=[q for _,q in placed]
-    stripe_info={"x0":x0,"sw":sw,"S":S,"assign":assign,"pack_up":pack_up}
+    out = [q for _, q in placed]
+
+    # saneo local
+    out = _final_sanitize(remnant, parts, out, x_bounds=x_bounds, grid_mm=max(0.5, grid_mm))
+
+    stripe_info = {"x0": x0, "sw": sw, "S": S, "assign": assign, "pack_up": pack_up}
     return out, x_bounds, stripe_info
 
 
@@ -914,59 +958,214 @@ def _time_up(t0):
 
 
 def _enforce_valid(remnant, parts, pl, x_bounds=None, grid_mm=1.0):
-    """
-    Garantiza inside && !overlap. Aplica:
-      1) saneo estricto por retroceso
-      2) búsqueda global en rejilla
-      3) lazo de seguridad (máx. 3 rondas)
-      4) si todo falla y MN_SAN_ALLOW_DROP=1, descarta conflictivas.
-    """
     rounds = 3
     allow_drop = (os.getenv("MN_SAN_ALLOW_DROP","1") == "1")
-
-    cur = [copy.deepcopy(p) for p in pl]
+    cur = normalize_placements_loose(pl)
     for _ in range(rounds):
         ok, _, _, bad = _all_valid(remnant, parts, cur)
         if ok:
             return cur
 
-        # 1) retrocesos suaves sobre las "bad"
-        cur1, _ = _final_sanitize_strict(
-            remnant, parts, cur,
-            anchor=os.getenv("MN_ANCHOR","TL"),
-            grid_mm=max(0.5, grid_mm),
-            max_tries=int(os.getenv("MN_SAN_MAX_TRIES","8")),
-            allow_drop=False
-        )
+        cur = normalize_placements_loose(cur)  # ← blindaje
+        cur1, _ = _final_sanitize_strict(remnant, parts, cur,
+                                        anchor=os.getenv("MN_ANCHOR","TL"),
+                                        grid_mm=max(0.5, grid_mm),
+                                        max_tries=int(os.getenv("MN_SAN_MAX_TRIES","8")),
+                                        allow_drop=False)
+
         ok1, _, _, _ = _all_valid(remnant, parts, cur1)
         if ok1:
             return cur1
 
-        # 2) búsqueda global
         cur2 = _final_sanitize(remnant, parts, cur1, x_bounds=x_bounds, grid_mm=max(0.5, grid_mm))
-        ok2, _, _, bad2 = _all_valid(remnant, parts, cur2)
+        ok2, _, _, _ = _all_valid(remnant, parts, cur2)
         if ok2:
             return cur2
-
-        # 3) si aún queda conflicto, continúa siguiente ronda con cur2
         cur = cur2
 
-    # 4) última opción: descartar conflictivas si está permitido
     ok, _, _, bad = _all_valid(remnant, parts, cur)
     if (not ok) and allow_drop and bad:
         keep = [p for i,p in enumerate(cur) if i not in bad]
         return keep
     return cur
 
+# -----------------------------
+# Overlap repair helpers
+# -----------------------------
+def _intersect_area(P, Q):
+    """Área de intersección (mm²) entre dos polígonos."""
+    try:
+        import pyclipper as pc
+    except Exception:
+        return 0.0
+    S = float(os.getenv("MN_CLIP_SCALE","20000"))
+    c = pc.Pyclipper()
+    c.AddPath([[int(round(x*S)), int(round(y*S))] for (x,y) in P], pc.PT_SUBJECT, True)
+    c.AddPath([[int(round(x*S)), int(round(y*S))] for (x,y) in Q], pc.PT_CLIP,    True)
+    r = c.Execute(pc.CT_INTERSECTION, pc.PFT_NONZERO, pc.PFT_NONZERO)
+    if not r: return 0.0
+    a = 0.0
+    for path in r:
+        a += abs(pc.Area(path)) / (S*S)
+    return a
+
+def _clip_intersect_area(P, R):
+    """Área de intersección P∩R donde R es un solo polígono (remanente)."""
+    # reusamos _intersect_area; R llega como polígono; si tu remanente es multi-path, adáptalo aquí.
+    return _intersect_area(P, R)
+
+def _poly_area_safe(P):
+    try:
+        return _poly_area(P)
+    except Exception:
+        s=0.0
+        for i in range(len(P)):
+            x1,y1=P[i]; x2,y2=P[(i+1)%len(P)]
+            s += x1*y2 - x2*y1
+        return abs(s)*0.5
+
+def _per_piece_overlap_stats(remnant, parts, placements):
+    """
+    Devuelve:
+      stats: [{'ov':overlap_mm2,'out':outside_mm2,'score':..., 'k':idx_en_pl}, ...]
+      polys: lista de polígonos actuales por k
+    """
+    # polígonos actuales
+    polys=[]
+    for k,p in enumerate(placements):
+        if p is None:  # Skip None entries
+            continue
+        i,r,x,y = _pl_read(p)
+        polys.append(_shift_poly(_rot_poly(parts[i], r), x, y))
+
+    stats=[]
+    for k,P in enumerate(polys):
+        # área fuera del remanente
+        aP   = _poly_area_safe(P)
+        aPin = _clip_intersect_area(P, remnant)
+        out  = max(0.0, aP - aPin)
+
+        # área solapada con otros
+        ov = 0.0
+        for j,Q in enumerate(polys):
+            if j==k: continue
+            ov += _intersect_area(P, Q)
+
+        # prioridad: primero solape, luego fuera
+        score = ov + 1.25*out
+        stats.append({'k':k, 'ov':ov, 'out':out, 'score':score})
+    #  NO ordenar aquí. Mantener alineación con posiciones (k).
+    # El ranking lo hará _violations_by_piece.
+    return stats, polys
+
+
+def _nudge_apart_once(remnant, parts, placements, k, grid_mm=1.0, x_bounds=None):
+    """
+    Pequeño “empujón” local (micro-desplazamientos) para apagar un solape
+    sin tocar rotación. Devuelve (ok, new_pl_or_pl).
+    """
+    i,r,x,y = _pl_read(placements[k])
+    Prot = _rot_poly(parts[i], r)
+    P0   = _shift_poly(Prot, x, y)
+    neigh=[]
+    for j,p in enumerate(placements):
+        if j == k or p is None:  # Skip self and None entries
+            continue
+        ii,rr,xx,yy = _pl_read(p)
+        neigh.append(_shift_poly(_rot_poly(parts[ii], rr), xx, yy))
+
+    ok0,ov0 = _inside_and_overlap(remnant, P0, neigh)
+    if ok0 and not ov0: 
+        return True, placements
+
+    step = max(0.25, float(grid_mm)*0.5)
+    # ordenado para acercar a esquina superior-izquierda (por defecto)
+    dirs = [(0, step), (-step, 0), (-step, step),
+            ( step, 0), (0,-step), ( step, step), (-step,-step)]
+    tries = int(os.getenv("MN_NUDGE_TRIES", "80"))
+    Xs=[p[0] for p in remnant]; Ys=[p[1] for p in remnant]
+    X0,X1=min(Xs),max(Xs); Y0,Y1=min(Ys),max(Ys)
+
+    def clamp(x,y):
+        b=_bbox(Prot); w=b[2]-b[0]; h=b[3]-b[1]
+        x=min(max(x, X0-b[0]), X1-w-b[0])
+        y=min(max(y, Y0-b[1]), Y1-h-b[1])
+        if x_bounds and (k in x_bounds):
+            xmin,xmax=x_bounds[k]; x=min(max(x, xmin), xmax)
+        return x,y
+
+    bx,by=x,y
+    for _ in range(tries):
+        improved=False
+        for dx,dy in dirs:
+            tx,ty=clamp(bx+dx,by+dy)
+            cand=_shift_poly(Prot, tx, ty)
+            ok,ov=_inside_and_overlap(remnant, cand, neigh)
+            if ok and not ov:
+                q=_pl_make_like(placements[k], tx, ty)
+                new = placements.copy(); new[k]=q
+                return True, new
+            # si mejora (menos solape), aceptar y seguir
+            inter=0.0
+            for Q in neigh: inter += _intersect_area(cand,Q)
+            if inter < ov0 - 1e-3:
+                bx,by=tx,ty; P0=cand; ov0=inter; improved=True; break
+        if not improved: 
+            break
+
+    # quedó con algo de solape
+    q=_pl_make_like(placements[k], bx, by)
+    new=placements.copy(); new[k]=q
+    return False, new
+
+
+def used_area_inside(remnant, parts, pl):
+    """
+    Área (mm²) de la unión de todas las piezas, intersectada con el remanente.
+    Usa Clipper: (⋃ piezas) ∩ R, y calcula el área de la unión resultante.
+    """
+    import pyclipper as pc
+    S = _pc_scale()
+
+    # Remanente a ints
+    R = _to_pc_path(remnant, S)
+
+    # Todas las piezas en su posición actual (mm → ints)
+    polys_mm = _placements_to_polys(parts, pl)
+    polys_pc = [_to_pc_path(P, S) for P in polys_mm]
+
+    # Intersecta cada pieza con R y acumula paths
+    inter_paths = []
+    for Pi in polys_pc:
+        c = pc.Pyclipper()
+        c.AddPath(Pi, pc.PT_SUBJECT, True)
+        c.AddPath(R,  pc.PT_CLIP,    True)
+        Ii = c.Execute(pc.CT_INTERSECTION, pc.PFT_NONZERO, pc.PFT_NONZERO)
+        if Ii:
+            inter_paths.extend(Ii)
+
+    if not inter_paths:
+        return 0.0
+
+    # Unión de todos los pedazos dentro de R
+    cu = pc.Pyclipper()
+    cu.AddPaths(inter_paths, pc.PT_SUBJECT, True)
+    U = cu.Execute(pc.CT_UNION, pc.PFT_NONZERO, pc.PFT_NONZERO)
+
+    return _paths_area_mm2(U, S)
+
 
 # --- pipeline ---
-def refine_from_raster(remnant, parts, placements_init, grid_mm, 
-                       step_init_mm=2.0, allowed_per_piece=None, micro_deg=0.0, tracer=None):
+def refine_from_raster(remnant, parts, placements_init, grid_mm,
+                       step_init_mm=2.0, allowed_per_piece=None, micro_deg=0.0, tracer=None,
+                       repair_remnant=None, repair_band=None):
+
+
     """Pipeline compacto 'arriba-izquierda' con invariantes inside && !overlap."""
     allow_drop = _env_bool("MN_SAN_ALLOW_DROP", True)
     
     t0 = time.time()
-    pl = [copy.deepcopy(p) for p in placements_init]
+    pl = normalize_placements(placements_init)
     stripe_info = None
 
     # 0) normalización rápida de etapas iniciales (no cambian topología)
@@ -1071,50 +1270,68 @@ def refine_from_raster(remnant, parts, placements_init, grid_mm,
     if tracer: tracer.frame("merge_left_out", _placements_to_polys(parts, pl), band=remnant)
 
     # 6) snap de aristas
-    pl = snap_to_common_edges(remnant, parts, pl, ang_eps=float(os.getenv("MN_EDGE_ANG_EPS","0.5"))*math.pi/180.0,
+    pl = snap_to_common_edges(remnant, parts, pl,
+                              ang_eps=float(os.getenv("MN_EDGE_ANG_EPS","0.5"))*math.pi/180.0,
                               snap_dist=float(os.getenv("MN_SNAP_DIST_MM","0.35")),
                               min_gain=float(os.getenv("MN_SNAP_MIN_OV_MM","0.5")),
                               passes=int(os.getenv("MN_SNAP_PASSES","2")),
                               tracer=tracer)
-    if _time_up(t0):
-        # arma info mínimo y retorna temprano
-        ok, outA, ovA, _ = _all_valid(remnant, parts, pl)
-        A_used = used_area_inside(remnant, parts, pl)
-        A_rem  = _poly_area(remnant)
-        info = {
-            "band_poly": remnant,
-            "x_bounds": locals().get("x_bounds"),
-            "stripe_info": locals().get("stripe_info"),
-            "outside_mm2": outA, "overlap_mm2": ovA,
-            "area_used_mm2": A_used,
-            "utilization_pct": (100.0 * A_used / (A_rem if A_rem>1e-9 else 1.0)),
-            "time_s": (time.time() - t0), "early_stop": True,
-        }
-        return pl, info
     if tracer: tracer.frame("snap_out", _placements_to_polys(parts, pl), band=remnant)
 
-    # 7) cinturón final (usa x_bounds) 
+    # 7) cinturón final (usa x_bounds)
     pl = _enforce_valid(remnant, parts, pl, x_bounds=x_bounds, grid_mm=max(0.5, grid_mm))
     if tracer: tracer.frame("post_enforce", _placements_to_polys(parts, pl), band=remnant)
-    # verificación final
-    ok, outA, ovA, bad = _all_valid(remnant, parts, pl)
-    if not ok and allow_drop:
-        keep=[]
-        for i,p in enumerate(pl):
-            if i in bad: continue
-            keep.append(p)
-        pl=keep
-        ok, outA, ovA, _ = _all_valid(remnant, parts, pl)
 
-    # --- armar 'info' para el caller ---
+    # 8) reparación final de solapes/"fuera"
+    pl = _repair_overlaps_pipeline(repair_remnant or remnant, parts, pl,
+                                grid_mm=max(0.5, grid_mm),
+                                x_bounds=None,
+                                allowed_per_piece=allowed_per_piece,
+                                max_passes=int(os.getenv("MN_REPAIR_PASSES","3")),
+                                tracer=tracer,
+                                band_poly=repair_band)
+
+    # blindaje antes del strict:
+    pl = normalize_placements_loose(pl)
+
+    # --- strict final: respetar flag de drop y NO perder piezas en tries intermedios ---
+    if tracer:
+        tracer.frame("repair_before_strict", _placements_to_polys(parts, pl), band=remnant)
+
+    allow_drop = (os.getenv("MN_SAN_ALLOW_DROP","1") == "1")
+    pl_before  = list(pl)  # por si el strict intentara dropear en tries intermedios
+
+    pl_norm = normalize_placements_loose(pl)  # blindaje
+    pl_after, dropped = _final_sanitize_strict(
+        remnant, parts, pl_norm,
+        anchor=os.getenv("MN_ANCHOR","TL"),
+        grid_mm=max(0.5, grid_mm),
+        max_tries=int(os.getenv("MN_SAN_MAX_TRIES","8")),
+        allow_drop=allow_drop
+    )
+
+    # si NO se permite drop y el strict volvió con menos piezas, revertimos
+    if (not allow_drop) and (len(pl_after) < len(pl_before)):
+        pl = pl_before
+    else:
+        pl = pl_after
+
+    if tracer:
+        tracer.frame("repair_final", _placements_to_polys(parts, pl), band=remnant)
+    if allow_drop:
+        print(f"[strict] allow_drop=1  after={len(pl)}")
+    else:
+        print(f"[strict] allow_drop=0  kept={len(pl)}")
+
+
+    # KPI / salida
+    ok, outA, ovA, _ = _all_valid(remnant, parts, pl)
     A_used = used_area_inside(remnant, parts, pl)
     A_rem  = _poly_area(remnant)
     info = {
-        "band_poly": remnant,          # la banda usada en esta corrida
-        "x_bounds":  locals().get("x_bounds"),   # límites por franja (si hubo)
-        "stripe_info": locals().get("stripe_info"),
-        "outside_mm2": outA,
-        "overlap_mm2": ovA,
+        "band_poly": remnant,
+        "x_bounds": x_bounds,
+        "outside_mm2": outA, "overlap_mm2": ovA,
         "area_used_mm2": A_used,
         "utilization_pct": (100.0 * A_used / (A_rem if A_rem>1e-9 else 1.0)),
         "time_s": (time.time() - t0),
@@ -1129,34 +1346,265 @@ def _placements_to_polys(parts, pl):
         out.append(_shift_poly(_rot_poly(parts[i], r), x, y))
     return out
 
-def used_area_inside(remnant, parts, placements, S=CLIP_S):
-    R = [[int(round(x*S)), int(round(y*S))] for (x,y) in remnant]
-    subjects=[]
-    for p in placements:
-        idx, rot, x, y = _pl_read(p)
-        P = _shift_poly(_rot_poly(parts[idx], rot), x, y)
-        subjects.append([[int(round(xx*S)), int(round(yy*S))] for (xx,yy) in P])
-    cu = pc.Pyclipper(); cu.AddPaths(subjects, pc.PT_SUBJECT, True)
-    U = cu.Execute(pc.CT_UNION, pc.PFT_NONZERO, pc.PFT_NONZERO)
-    ci = pc.Pyclipper(); ci.AddPaths(U, pc.PT_SUBJECT, True); ci.AddPath(R, pc.PT_CLIP, True)
-    I = ci.Execute(pc.CT_INTERSECTION, pc.PFT_NONZERO, pc.PFT_NONZERO)
-    a=0
-    for d in I: a += abs(pc.Area(d))
-    return a/(S*S)
+# --- Violaciones por pieza: fuera de remanente y solape con vecinos ----
+def _pc_scale():
+    return float(os.getenv("MN_CLIP_SCALE", "20000"))
 
-def _poly_area(P):
-    a = 0.0
-    for i in range(len(P)):
-        x1, y1 = P[i]
-        x2, y2 = P[(i + 1) % len(P)]
-        a += x1 * y2 - x2 * y1
-    return abs(a) * 0.5
-    return a/(S*S)
+def _to_pc_path(poly, S):
+    # poly: [(x,y), ...] en mm -> [(X,Y),...] ints
+    return [(int(round(x*S)), int(round(y*S))) for (x,y) in poly]
 
-def _poly_area(P):
+def _paths_area_mm2(paths, S):
+    # áreas positivas en mm² (suma de caminos)
+    if not paths: 
+        return 0.0
+    invS2 = 1.0/(S*S)
     a = 0.0
-    for i in range(len(P)):
-        x1, y1 = P[i]
-        x2, y2 = P[(i + 1) % len(P)]
-        a += x1 * y2 - x2 * y1
-    return abs(a) * 0.5
+    for P in paths:
+        # área signed de un path (int coords); Clipper usa orientación
+        s = 0
+        n = len(P)
+        if n < 3: 
+            continue
+        for i in range(n):
+            x1,y1 = P[i]
+            x2,y2 = P[(i+1)%n]
+            s += x1*y2 - x2*y1
+        a += abs(s)*0.5
+    return a*invS2
+
+def _violations_by_piece(remnant, parts, pl, tol_mm2=None):
+    """
+    Devuelve lista de tuplas por **posición** de placement:
+      (pos, idx, outside_mm2, overlap_mm2, score)
+    donde:
+      - pos: índice en la lista 'pl'
+      - idx: id de pieza (geom) leído del placement
+    """
+    tol = float(os.getenv("MN_OVERLAP_TOL_MM2", "0.5")) if tol_mm2 is None else float(tol_mm2)
+
+    stats, _polys = _per_piece_overlap_stats(remnant, parts, pl)
+    out = []
+    for pos, p in enumerate(pl):
+        i, r, x, y = _pl_read(p)          # id de pieza en este placement
+        s = stats[pos]                    # <-- alineado por POSICIÓN
+        outA = float(s["out"])
+        ovA  = float(s["ov"])
+        sc   = outA + ovA
+        if sc > tol:
+            out.append( (pos, i, outA, ovA, sc) )
+
+    # peor primero
+    out.sort(key=lambda t: t[4], reverse=True)
+    return out
+
+
+
+
+def _piece_poly_at(parts, pl, k):
+    # polígono en mm de la pieza k en su placement actual
+    return _placements_to_polys(parts, [pl[k]])[0]
+
+def _fits_without_conflict(remnant, parts, pl, k, x_mm, y_mm, tol_mm=0.05):
+    """Coloca temporalmente k en (x,y) y verifica:
+       - todo el polígono dentro de remanente
+       - sin solapar a vecinos.
+    """
+    sample = pl[k]
+    tmp = _pl_make_like(sample, x_mm, y_mm)
+    P = _placements_to_polys(parts, [tmp])[0]
+    neigh = _placements_to_polys(parts, [q for i,q in enumerate(pl) if i != k])
+    inside, overlap = _inside_and_overlap(remnant, P, neigh)
+    # inside True => todo dentro; overlap mm> tol_area?
+    tol_area = max(tol_mm*tol_mm, 1e-6)
+    return inside and (overlap <= tol_area)
+
+
+def _reinsert_greedy(remnant, parts, pl, k,
+                     grid_mm=1.0, x_bounds=None,
+                     allowed_per_piece=None, tracer=None, band_poly=None):
+    """
+    Reinsertar la pieza k explorando rejilla y rotaciones.
+    Preferencias:
+      - Arriba/izquierda (columnar).
+      - Penalizar derrame a la derecha de la BANDA (suave).
+      - Permitir salir de la banda si hace falta.
+    """
+    import os, numpy as np, pyclipper as pc
+    S = _pc_scale()
+
+    # base sin la víctima
+    base = [pl[i] for i in range(len(pl)) if i != k]
+    polys_base = _placements_to_polys(parts, base)
+    union_base = None
+    if polys_base:
+        cu = pc.Pyclipper()
+        cu.AddPaths([_to_pc_path(P, S) for P in polys_base], pc.PT_SUBJECT, True)
+        union_base = cu.Execute(pc.CT_UNION, pc.PFT_NONZERO, pc.PFT_NONZERO)
+
+    idx, rot0, x0, y0 = _pl_read(pl[k])
+
+    # rotaciones candidatas
+    rots = _rot_candidates(idx, allowed_per_piece)
+    if not rots:
+        rots = [rot0]
+
+    # bbox del REMANENTE
+    xs = [p[0] for p in remnant]; ys = [p[1] for p in remnant]
+    X0, X1 = min(xs), max(xs); Y0, Y1 = min(ys), max(ys)
+
+    # límite derecho de la banda (para penalizar spill), si existe
+    band_xmax = None
+    if band_poly:
+        bx = [p[0] for p in band_poly]
+        band_xmax = max(bx)
+
+    # paso de rejilla
+    step = max(float(os.getenv("MN_REPAIR_GRID_MM", str(grid_mm))), 0.25)
+    xsam = np.arange(X0, X1 + 1e-9, step)
+    ysam = np.arange(Y1, Y0 - 1e-9, -step)   # ← recorre de ARRIBA hacia ABAJO
+
+    # pesos del score
+    W_LEFT = 2.0            # empuja a la izquierda
+    W_UP   = 1.0            # empuja hacia arriba
+    W_SPILL= 5.0            # penaliza salir de la banda (suave)
+    W_MOVE = 0.05           # no moverse demasiado si hay empates
+
+    best = None  # (score, (x,y,rot))
+
+    for rot in rots:
+        Pgeom = _rot_poly(parts[idx], rot)
+        Ppc_geom = _to_pc_path(Pgeom, S)
+        aP = _paths_area_mm2([Ppc_geom], S)
+
+        # ancho de la pieza para estimar spill
+        ax = [p[0] for p in Pgeom]; wP = (max(ax) - min(ax)) if ax else 0.0
+
+        for x in xsam:
+            for y in ysam:
+                Ppc = [[int(round(px*S + x*S)), int(round(py*S + y*S))] for (px,py) in Pgeom]
+
+                # 1) contención en remanente
+                cI = pc.Pyclipper()
+                cI.AddPath(Ppc, pc.PT_SUBJECT, True)
+                cI.AddPath(_to_pc_path(remnant, S), pc.PT_CLIP, True)
+                I = cI.Execute(pc.CT_INTERSECTION, pc.PFT_NONZERO, pc.PFT_NONZERO)
+                if not I: 
+                    continue
+                aI = _paths_area_mm2(I, S)
+                if aI < 0.995 * aP:   # más estricto para evitar “esquinas” fuera
+                    continue
+
+                # 2) sin solape con el resto
+                if union_base:
+                    cO = pc.Pyclipper()
+                    cO.AddPaths(union_base, pc.PT_SUBJECT, True)
+                    cO.AddPath(Ppc, pc.PT_CLIP, True)
+                    O = cO.Execute(pc.CT_INTERSECTION, pc.PFT_NONZERO, pc.PFT_NONZERO)
+                    if O and _paths_area_mm2(O, S) > float(os.getenv("MN_OVERLAP_TOL_MM2","0.05")):
+                        continue
+
+                # 3) score: izquierda + arriba + poco derrame + poco movimiento
+                spill = 0.0
+                if band_xmax is not None:
+                    spill = max(0.0, (x + wP) - band_xmax)  # cuánto “se sale” a la derecha
+
+                # preferir x pequeño y y grande (arriba)
+                score = (W_LEFT * (x - X0)) \
+                        + (W_UP   * (Y1 - y)) \
+                        + (W_SPILL * spill) \
+                        + (W_MOVE * ((x - x0)**2 + (y - y0)**2) ** 0.5)
+
+                if (best is None) or (score < best[0]):
+                    best = (score, (x, y, rot))
+
+    if best is None:
+        if tracer:
+            tracer.frame(f"repair_after_{k}_fail",
+                         _placements_to_polys(parts, pl), band=None)
+        return False, pl
+
+    _, (x, y, rot) = best
+    newk = _pl_make_like(pl[k], x, y)
+    try:
+        if isinstance(newk, dict):
+            newk["rot_deg"] = float(rot)
+        else:
+            setattr(newk, "rot_deg", float(rot))
+    except Exception:
+        pass
+
+    out = base[:k] + [newk] + base[k:]
+
+    if tracer:
+        tracer.frame(f"repair_after_{k}_ok",
+                     _placements_to_polys(parts, out), band=None)
+    return True, out
+
+def _repair_overlaps_pipeline(remnant, parts, pl, grid_mm=1.0, x_bounds=None,
+                              allowed_per_piece=None, max_passes=3, tracer=None,
+                              band_poly=None):
+    """
+    Itera pases de reparación. En cada pase:
+      1) Calcula violaciones por **posición** de placement (outside + overlap).
+      2) Intenta reinsertar, en orden, al primer placement culpable que logre recolocarse.
+      3) Recalcula violaciones en el siguiente pase.
+    Se permite salir de la banda (x_bounds se ignora en repair) pero se puede penalizar
+    con band_poly dentro de _reinsert_greedy.
+    """
+    import os
+
+    tol = float(os.getenv("MN_OVERLAP_TOL_MM2", "0.5"))
+    passes = int(max_passes)
+    cur = list(pl)
+
+    for it in range(1, passes + 1):
+        # Violaciones alineadas por POSICIÓN en 'cur'
+        viols = _violations_by_piece(remnant, parts, cur, tol_mm2=tol)
+        if not viols:
+            break
+
+        if tracer:
+            tracer.frame(f"repair_iter_{it}_start",
+                         _placements_to_polys(parts, cur), band=None)
+
+        # Log de los 5 peores
+        print("[repair] iter", it, "TOP:",
+              [(pos, {"idx": idx,
+                      "out": round(outA, 2),
+                      "ov":  round(ovA, 2),
+                      "score": round(sc, 2)})
+               for (pos, idx, outA, ovA, sc) in viols[:5]])
+
+        placed_this_iter = False
+
+        # Probar en orden hasta que alguno se reubique
+        for (pos, idx, outA, ovA, sc) in viols:
+            if tracer:
+                tracer.frame(f"repair_iter_{it}_pick_{pos}",
+                             _placements_to_polys(parts, cur), band=None)
+
+            ok, newcur = _reinsert_greedy(remnant, parts, cur, pos,
+                                          grid_mm=grid_mm, x_bounds=None,
+                                          allowed_per_piece=allowed_per_piece,
+                                          tracer=tracer, band_poly=band_poly)
+            if ok:
+                if tracer:
+                    tracer.frame(f"repair_iter_{it}_ok_{pos}",
+                                 _placements_to_polys(parts, newcur), band=None)
+                cur = newcur
+                placed_this_iter = True
+                break
+            else:
+                if tracer:
+                    tracer.frame(f"repair_iter_{it}_fail_{pos}",
+                                 _placements_to_polys(parts, cur), band=None)
+
+        if not placed_this_iter:
+            # No hubo forma de recolocar a nadie en este pase → detener
+            break
+
+        # Se recolocó al menos uno: volver a calcular violaciones en el próximo pase
+        continue
+
+    return cur

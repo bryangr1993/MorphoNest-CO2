@@ -68,6 +68,7 @@ class DebugTracer:
                     w.writerow(["ts","stage","event","piece","rot","dx","dy","outside_mm2","overlap_mm2","note"])
         self.frame_id = 0
         self.remnant = None
+        self._ctx = ""   # contexto textual para los títulos (p.ej., "try 0")
 
     def start(self, remnant):
         self.remnant = remnant
@@ -77,6 +78,10 @@ class DebugTracer:
         with open(self.csv, "a", newline="") as f:
             w = csv.writer(f)
             w.writerow([time.time(), stage, event, piece, rot, dx, dy, f"{outside:.3f}", f"{overlap:.3f}", note])
+
+    def set_context(self, ctx):
+        """Fija el contexto textual para los próximos frames (p.ej. 'try 0')."""
+        self._ctx = str(ctx) if ctx is not None else ""
 
     def frame(self, stage, polys, band=None, labels=True):
         if not self.enabled: return
@@ -129,7 +134,9 @@ class DebugTracer:
 
         ax.set_aspect("equal", adjustable="box")
         ax.set_xlim(x0, x1); ax.set_ylim(y0, y1)
-        ax.set_title(f"{stage} | outside/overlap mm²")
+        # ax.set_title(f"{stage} | outside/overlap mm²")
+        title = f"[{self._ctx}] {stage}" if getattr(self, "_ctx", "") else stage
+        ax.set_title(f"{title} | outside/overlap mm²")
         fp = os.path.join(self.figdir, f"{self.frame_id:04d}_{stage}.png")
         fig.tight_layout()
         fig.savefig(fp); plt.close(fig)

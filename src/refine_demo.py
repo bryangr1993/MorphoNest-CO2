@@ -35,80 +35,7 @@ ENV_MICRO_DEG = float(os.getenv("MN_MICRO_DEG", "2.0"))
 SCALE = 1000.0  # 1 mm -> 1000 unidades enteras
 
 # --------------------- Helpers de placement (única fuente) ---------------------
-def _pl_read(p) -> Tuple[int, float, float, float]:
-    """Devuelve (idx, rot_deg, x_mm, y_mm) sin asumir tipo/campos."""
-    if isinstance(p, dict):
-        idx = p.get('idx', p.get('id', p.get('i', p.get('index', 0))))
-        rot = p.get('rot', p.get('rotation_deg', p.get('theta', p.get('angle_deg', 0.0)))) or 0.0
-        x = p.get('x_mm', p.get('x', p.get('cx', p.get('tx', 0.0))))
-        y = p.get('y_mm', p.get('y', p.get('cy', p.get('ty', 0.0))))
-        return int(idx), float(rot), float(x), float(y)
-
-    if dataclasses.is_dataclass(p):
-        return _pl_read(dataclasses.asdict(p))
-
-    if hasattr(p, '_asdict'):  # namedtuple
-        return _pl_read(p._asdict())
-
-    # objeto con atributos
-    def _attr(*names, default=None):
-        for n in names:
-            if hasattr(p, n):
-                return getattr(p, n)
-        return default
-
-    idx = _attr('idx','id','i','index', default=0)
-    rot = float(_attr('rot','rotation_deg','theta','angle_deg','r', default=0.0))
-    x = float(_attr('x_mm','x','cx','tx', default=0.0))
-    y = float(_attr('y_mm','y','cy','ty', default=0.0))
-    return int(idx), rot, x, y
-
-
-def _pl_make_like(sample: Any, x_mm: float, y_mm: float):
-    """Clona el placement manteniendo su “tipo” y actualiza coordenadas."""
-    if isinstance(sample, dict):
-        q = dict(sample)
-        if 'x_mm' in q and 'y_mm' in q:
-            q['x_mm'], q['y_mm'] = float(x_mm), float(y_mm)
-        elif 'x' in q and 'y' in q:
-            q['x'], q['y'] = float(x_mm), float(y_mm)
-        else:
-            q['x_mm'], q['y_mm'] = float(x_mm), float(y_mm)
-        return q
-
-    if dataclasses.is_dataclass(sample):
-        fields = {f.name for f in dataclasses.fields(sample)}
-        kwargs = {f: getattr(sample, f) for f in fields}
-        if 'x_mm' in fields and 'y_mm' in fields:
-            kwargs['x_mm'], kwargs['y_mm'] = float(x_mm), float(y_mm)
-            return type(sample)(**kwargs)
-        if 'x' in fields and 'y' in fields:
-            kwargs['x'], kwargs['y'] = float(x_mm), float(y_mm)
-            return type(sample)(**kwargs)
-        kwargs['x_mm'], kwargs['y_mm'] = float(x_mm), float(y_mm)
-        return kwargs  # fallback dict-like
-
-    if hasattr(sample, '_asdict') and hasattr(sample, '_replace'):
-        d = sample._asdict()
-        if 'x_mm' in d and 'y_mm' in d:
-            d['x_mm'], d['y_mm'] = float(x_mm), float(y_mm)
-        elif 'x' in d and 'y' in d:
-            d['x'], d['y'] = float(x_mm), float(y_mm)
-        else:
-            d['x_mm'], d['y_mm'] = float(x_mm), float(y_mm)
-        return sample._replace(**d)
-
-    q = copy.copy(sample)
-    if hasattr(q, '__dict__'):
-        if hasattr(q, 'x_mm') and hasattr(q, 'y_mm'):
-            q.x_mm, q.y_mm = float(x_mm), float(y_mm)
-        elif hasattr(q, 'x') and hasattr(q, 'y'):
-            q.x, q.y = float(x_mm), float(y_mm)
-        else:
-            setattr(q, 'x_mm', float(x_mm)); setattr(q, 'y_mm', float(y_mm))
-        return q
-
-    return {'like': type(sample).__name__, 'x_mm': float(x_mm), 'y_mm': float(y_mm)}
+from placement_helpers import _pl_read, _pl_make_like
 
 
 # --------------------- Utilidades geométricas ---------------------
@@ -515,7 +442,7 @@ def main(inst_path: str,
 
     # Add debug tracer after getting remnant_band and placements_before
     dbg = DebugTracer(root=root, tag="dagli", enabled=(os.getenv("MN_DEBUG","0")=="1"))
-    dbg.start(remnant_band)  # band como contenedor de trabajo
+    dbg.start(remnant)  # eje y métricas vs remanente COMPLETO
 
     # Auto–expand: intentos de ensanchar banda si falta colocar piezas
     max_expands = int(os.getenv("MN_BAND_MAX_EXPANDS","3"))
@@ -526,25 +453,35 @@ def main(inst_path: str,
         # Durante los intentos intermedios NO se dropean piezas
         os.environ["MN_SAN_ALLOW_DROP"] = "0" if t < max_expands else "1"
 
+        dbg.set_context(f"try {t}")
         # Add debug frame before refine_from_raster
         dbg.frame("seeded", _build_absolute_polys(parts_norm, placements_before), band=remnant_band)
 
         # Pass tracer to refine_from_raster
+        dbg.frame("pre_repair_call",
+                _build_absolute_polys(parts_norm, placements_before),
+                band=remnant_band)
+
         refined, info = refine_from_raster(
-            remnant=_make_band_left_with_width(remnant, band_w),
+            remnant=_make_band_left_with_width(remnant, band_w),  # banda al pipeline
             parts=parts_norm,
             placements_init=placements_before,
             grid_mm=grid_mm,
             step_init_mm=max(2.0, 2*grid_mm),
             allowed_per_piece=allowed_per_piece,
             micro_deg=micro_deg,
-            tracer=dbg,  # Add tracer parameter
+            tracer=dbg,
+            repair_remnant=remnant,  # remanente completo solo para el repair
+            repair_band=remnant_band,       # banda actual para penalizar spill
         )
+        dbg.frame("post_repair_call",
+                _build_absolute_polys(parts_norm, refined),
+                band=remnant_band)
 
         n_placed = len(refined)
         missing  = n_target - n_placed
         print(f"[band] try {t}: width={band_w:.2f}  placed={n_placed}/{n_target}")
-
+        
         if missing <= 0:
             break  # todo colocado
         # ensancha banda (15% cada intento) sin rebasar el contenedor
