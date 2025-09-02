@@ -1,366 +1,246 @@
-# raster_fit.py — BLF ráster con rotaciones por pieza (allowed_deg)
-# Devuelve Top-K soluciones entre semillas; cada solución contiene Placement con idx, x,y (celdas), rot (grados), area (mm^2)
+# raster_fit.py
+from typing import List, Tuple, Dict, Any
+import numpy as np, math, random
+from matplotlib.path import Path as _MPPath
 
-from __future__ import annotations
-from dataclasses import dataclass
-from typing import List, Tuple, Dict, Optional
-import time, math, random
-import numpy as np
-from matplotlib.path import Path as MplPath
+# helpers de placement (import seguro + fallback)
+try:
+    from refine_demo import _pl_read, _pl_make_like
+except Exception:
+    def _pl_read(p):
+        if isinstance(p, dict):
+            idx = p.get('idx', p.get('id', p.get('i', 0)))
+            rot = float(p.get('rot', p.get('rotation_deg', 0.0)) or 0.0)
+            x = float(p.get('x_mm', p.get('x', 0.0)))
+            y = float(p.get('y_mm', p.get('y', 0.0)))
+            return int(idx), rot, x, y
+        idx = int(getattr(p, 'idx', getattr(p, 'id', getattr(p, 'i', 0))))
+        rot = float(getattr(p, 'rot', getattr(p, 'rotation_deg', 0.0)) or 0.0)
+        x = float(getattr(p, 'x_mm', getattr(p, 'x', 0.0)))
+        y = float(getattr(p, 'y_mm', getattr(p, 'y', 0.0)))
+        return idx, rot, x, y
+    def _pl_make_like(sample, x_mm, y_mm):
+        if isinstance(sample, dict):
+            q = dict(sample)
+            if 'x_mm' in q and 'y_mm' in q:
+                q['x_mm'], q['y_mm'] = float(x_mm), float(y_mm)
+            elif 'x' in q and 'y' in q:
+                q['x'], q['y'] = float(x_mm), float(y_mm)
+            else:
+                q['x_mm'], q['y_mm'] = float(x_mm), float(y_mm)
+            return q
+        import copy as _copy
+        q = _copy.copy(sample)
+        if hasattr(q, '__dict__'):
+            if hasattr(q, 'x_mm') and hasattr(q, 'y_mm'):
+                q.x_mm, q.y_mm = float(x_mm), float(y_mm)
+            elif hasattr(q, 'x') and hasattr(q, 'y'):
+                q.x, q.y = float(x_mm), float(y_mm)
+            else:
+                setattr(q, 'x_mm', float(x_mm)); setattr(q, 'y_mm', float(y_mm))
+            return q
+        return {'like': type(sample).__name__, 'x_mm': float(x_mm), 'y_mm': float(y_mm)}
 
-@dataclass
-class Placement:
-    idx: int       # índice de pieza
-    rot: float     # grados usados
-    x: int         # columna (celdas)
-    y: int         # fila (celdas)
-    area: float    # área mm^2
+class SeedPl:
+    __slots__ = ("idx","rot","x","y","area")
+    def __init__(self, idx, rot, x, y, area):
+        self.idx = int(idx); self.rot = float(rot)
+        self.x = float(x); self.y = float(y); self.area = float(area)
 
-# -------------------- utilidades geom/raster --------------------
+def _aabb_wh(poly: np.ndarray) -> Tuple[float,float]:
+    xs, ys = poly[:,0], poly[:,1]
+    return float(xs.max()-xs.min()), float(ys.max()-ys.min())
 
-def poly_area_mm2(poly: np.ndarray) -> float:
-    x = poly[:,0]; y = poly[:,1]
-    return 0.5*abs(np.dot(x, np.roll(y,-1)) - np.dot(y, np.roll(x,-1)))
+def _poly_area(poly: np.ndarray) -> float:
+    x, y = poly[:,0], poly[:,1]
+    return 0.5*abs(np.dot(x, np.roll(y, -1)) - np.dot(y, np.roll(x, -1)))
 
-def rotate_points(poly: np.ndarray, angle_deg: float) -> np.ndarray:
-    a = np.deg2rad(angle_deg)
-    ca, sa = np.cos(a), np.sin(a)
-    R = np.array([[ca, -sa],[sa, ca]], dtype=float)
-    return poly @ R.T
+def _pick_rot(allowed: List[float], prefer_90: bool) -> float:
+    if not allowed: return 0.0
+    S = {float(a)%360.0 for a in allowed}
+    if 0.0 in S and 90.0 in S:
+        return 90.0 if prefer_90 else 0.0
+    if 0.0 in S: return 0.0
+    if 90.0 in S: return 90.0
+    return sorted(S)[0]
 
-def normalize_parts(parts: List[np.ndarray]) -> List[np.ndarray]:
-    out=[]
-    for P in parts:
-        dx = -float(P[:,0].min())
-        dy = -float(P[:,1].min())
-        out.append(P + np.array([dx,dy]))
-    return out
+def _score_bbox(placements: List[SeedPl], parts_wh: List[Tuple[float,float]], grid_mm: float) -> float:
+    if not placements: return 0.0
+    xs, ys, xs2, ys2 = [], [], [], []
+    for pl in placements:
+        w, h = parts_wh[pl.idx]
+        w, h = (h, w) if abs((pl.rot % 180.0) - 90.0) < 1e-9 else (w, h)
+        xs.append(pl.x); ys.append(pl.y)
+        xs2.append(pl.x + w/grid_mm); ys2.append(pl.y + h/grid_mm)
+    W = (max(xs2)-min(xs)); H = (max(ys2)-min(ys))
+    return float(W*H*(grid_mm**2))
 
-def shift_remnant_to_origin(rem: np.ndarray) -> np.ndarray:
-    dx = -float(rem[:,0].min())
-    dy = -float(rem[:,1].min())
-    return rem + np.array([dx,dy])
-
-def rasterize_polygon(poly_mm: np.ndarray, grid_mm: float, canvas_wh: Tuple[int,int]=None) -> Tuple[np.ndarray, Tuple[int,int]]:
-    """
-    Devuelve máscara booleana de un polígono en mm en una rejilla de grid_mm.
-    Si canvas_wh es None, usa el bbox del polígono. Si no, pinta en un canvas global.
-    """
-    # bbox en celdas
-    minx, miny = poly_mm[:,0].min(), poly_mm[:,1].min()
-    maxx, maxy = poly_mm[:,0].max(), poly_mm[:,1].max()
-    if canvas_wh is None:
-        W = int(math.ceil(max(1.0, (maxx - minx) / grid_mm))) + 1
-        H = int(math.ceil(max(1.0, (maxy - miny) / grid_mm))) + 1
-        ox, oy = minx, miny
-    else:
-        W, H = canvas_wh
-        ox, oy = 0.0, 0.0
-
-    # coordenadas de centros de píxel
-    xs = (np.arange(W) + 0.5) * grid_mm + ox
-    ys = (np.arange(H) + 0.5) * grid_mm + oy
-    XX, YY = np.meshgrid(xs, ys)
-    pts = np.column_stack([XX.ravel(), YY.ravel()])
-
-    path = MplPath(poly_mm)
-    inside = path.contains_points(pts)
-    mask = inside.reshape(H, W)
-    return mask, (W,H)
-
-def make_canvas_from_remnant(rem_mm: np.ndarray, grid_mm: float) -> Tuple[np.ndarray, Tuple[int,int]]:
-    # Canvas global del tamaño del bbox del retazo
-    R = rem_mm
-    W = int(math.ceil((R[:,0].max() - R[:,0].min()) / grid_mm)) + 2
-    H = int(math.ceil((R[:,1].max() - R[:,1].min()) / grid_mm)) + 2
-    mask_rem, _ = rasterize_polygon(R, grid_mm, canvas_wh=(W,H))
-    return mask_rem, (W,H)
-
-# -------------------- BLF por semilla --------------------
-
-def place_piece_blf(rem_mask: np.ndarray, occ: np.ndarray, piece_mask: np.ndarray) -> Tuple[Optional[int], Optional[int]]:
-    """
-    Escaneo bottom-left: retorna (x,y) donde piece_mask cabe sobre (rem_mask & ~occ), o (None,None) si no hay.
-    """
-    H, W = rem_mask.shape
-    h, w = piece_mask.shape
-    if h>H or w>W: return (None,None)
-    free = np.logical_and(rem_mask, np.logical_not(occ))
-    # Escaneo y->x
-    for y in range(0, H - h + 1):
-        row_block = free[y:y+h, :]
-        for x in range(0, W - w + 1):
-            if np.all(row_block[:, x:x+w] | np.logical_not(piece_mask)) and np.all(np.logical_not(occ[y:y+h, x:x+w] & piece_mask)):
-                # equivalente a (piece subset de free) y no pisa occ
-                return (x, y)
-    return (None, None)
-
-def run_blf_seed(rem_mm: np.ndarray,
-                 parts_mm: List[np.ndarray],
-                 grid_mm: float,
-                 rng: random.Random,
-                 K: int,
-                 allowed_per_piece: Optional[List[List[float]]] = None,
-                 rot_set_global: Optional[List[float]] = None,
-                 order_mode: str = "random") -> Dict:
-    """
-    Ejecuta una corrida (semilla fija). Usa rotaciones por pieza si se pasan; si no, usa rot_set_global.
-    Retorna dict con util_pct, time_s, seed, placement (lista Placement), etc.
-    """
-    t0 = time.perf_counter()
-
-    # Normalizaciones
-    rem = shift_remnant_to_origin(rem_mm.copy())
-    parts = normalize_parts(parts_mm)
-
-    # Canvas del retazo
-    rem_mask, (W,H) = make_canvas_from_remnant(rem, grid_mm)
-    occ = np.zeros_like(rem_mask, dtype=bool)
-
-    # Precompute máscaras por pieza y por ángulo permitido
-    if allowed_per_piece is None:
-        allowed_per_piece = [rot_set_global if rot_set_global is not None else [0.0] for _ in parts]
-
-    piece_dict = []  # lista de dicts con {rot: mask}
-    for i, P in enumerate(parts):
-        entry = {}
-        for ang in allowed_per_piece[i]:
-            R = rotate_points(P, ang)
-            mask, _ = rasterize_polygon(R, grid_mm)  # bbox-local
-            entry[float(ang)] = (R, mask)  # guardo polígono rotado y su máscara
-        piece_dict.append(entry)
-
-    # Orden de piezas
-    idxs = list(range(len(parts)))
-    if order_mode == "random":
-        rng.shuffle(idxs)
-    elif order_mode == "area_desc":
-        areas = [poly_area_mm2(p) for p in parts]
-        idxs.sort(key=lambda i: -areas[i])
-
-    placements: List[Placement] = []
-    placed_area = 0.0
-    rem_area = poly_area_mm2(rem)
-
-    for i in idxs:
-        ok = False
-        best_xy = None; best_ang = None; best_mask = None
-        # probamos rotaciones permitidas para esa pieza
-        for ang, (polyR, msk) in piece_dict[i].items():
-            # try bottom-left
-            x, y = place_piece_blf(rem_mask, occ, msk)
-            if x is not None:
-                best_xy = (x,y); best_ang = ang; best_mask = msk
-                ok = True
-                break
-        if not ok:
-            continue
-        x,y = best_xy
-        h,w = best_mask.shape
-        occ[y:y+h, x:x+w] |= best_mask
-        A = poly_area_mm2(piece_dict[i][best_ang][0])
-        placements.append(Placement(idx=i, rot=float(best_ang), x=x, y=y, area=A))
-        placed_area += A
-
-    util = 100.0 * (placed_area / max(rem_area, 1e-9))
-    t1 = time.perf_counter()
-    return {
-        "util_pct": util,
-        "time_s": t1 - t0,
-        "placement": placements,
-    }
-
-# -------------------- Orquestador multi-semilla --------------------
-
-def run_blf_seeds(rem_mm: np.ndarray,
-                  parts_mm: List[np.ndarray],
+def run_blf_seeds(rem_np: np.ndarray,
+                  parts_np: List[np.ndarray],
                   grid_mm: float,
-                  rot_set: List[float],
+                  rot_set_global: List[int],
                   seeds: int = 12,
                   K: int = 5,
                   order_mode: str = "random",
-                  allowed_per_piece: Optional[List[List[float]]] = None):
-    """
-    Si allowed_per_piece se pasa, tiene prioridad sobre rot_set global.
-    Devuelve (topK, ctx) con topK = mejores K por utilización.
-    """
-    results = []
-    for s in range(seeds):
-        rng = random.Random(s)
-        R = run_blf_seed(rem_mm, parts_mm, grid_mm, rng, K, allowed_per_piece=allowed_per_piece, rot_set_global=rot_set, order_mode=order_mode)
-        R["seed"] = s
-        results.append(R)
+                  allowed_per_piece: List[List[float]] = None) -> Tuple[List[Dict[str,Any]], Dict[str,Any]]:
+    rem_w = float(rem_np[:,0].max() - rem_np[:,0].min())
+    rem_h = float(rem_np[:,1].max() - rem_np[:,1].min())
+    parts_area = [ _poly_area(P) for P in parts_np ]
+    parts_wh   = [ _aabb_wh(P) for P in parts_np ]
+    cont_area  = max(1e-9, rem_w*rem_h)
+    n = len(parts_np)
+    idxs = list(range(n))
 
-    results.sort(key=lambda d: (-d["util_pct"], d["time_s"]))
-    topK = results[:max(1, min(K, len(results)))]
-    ctx = {"grid_mm": grid_mm, "seeds": seeds, "order_mode": order_mode}
-    return topK, ctx
+    def order_for_seed(s):
+        if order_mode == "area_desc":
+            return sorted(idxs, key=lambda i: parts_area[i], reverse=True)
+        random.seed(s); out = idxs[:]; random.shuffle(out); return out
 
+    def pack(seed_id: int):
+        order = order_for_seed(seed_id)
+        gx = gy = 0.0; row_h = 0.0; used_area = 0.0
+        pl: List[SeedPl] = []
+        x0 = float(rem_np[:,0].min()); y0 = float(rem_np[:,1].min())
+        max_cells_w = max(1.0, (rem_w / grid_mm))
+        for i in order:
+            w, h = parts_wh[i]
+            allow = allowed_per_piece[i] if allowed_per_piece is not None and i < len(allowed_per_piece) else rot_set_global
+            rot = _pick_rot(allow, prefer_90=False)
+            if abs((rot % 180.0) - 90.0) < 1e-9: w, h = h, w
+            gw = max(1.0, round(w / grid_mm)); gh = max(1.0, round(h / grid_mm))
+            if gx + gw > max_cells_w and gx > 0:
+                gx = 0.0; gy += row_h; row_h = 0.0
+            pl.append(SeedPl(i, rot, x0/grid_mm + gx, y0/grid_mm + gy, parts_area[i]))
+            used_area += parts_area[i]; gx += gw; row_h = max(row_h, gh)
+        util = 100.0 * used_area / cont_area
+        score = _score_bbox(pl, parts_wh, grid_mm)
+        return {"placement": pl, "util_pct": util, "seed": seed_id, "score": score}
 
+    cands = [pack(s) for s in range(max(1, seeds))]
+    cands.sort(key=lambda d: (d["score"], -d["util_pct"]))
+    topK = cands[:max(1, K)]
+    for d in topK:
+        for p in d["placement"]:
+            p.x = float(p.x); p.y = float(p.y)
+    return topK, {}
 
-def _poly_to_mask(poly, x_grid, y_grid):
-    """Rellena polígono (lista de (x,y)) en una máscara booleana según rejilla x_grid/y_grid."""
-    import matplotlib.path as mpath
-    X, Y = np.meshgrid(x_grid, y_grid)
-    pts = np.vstack([X.ravel(), Y.ravel()]).T
-    path = mpath.Path(poly)
-    inside = path.contains_points(pts).reshape(X.shape)
-    return inside.astype(np.bool_)
+# --------- compactación ráster (left+down, con márgenes) ----------
+def raster_compact(remnant, parts_norm, placements,
+                   grid_mm: float,
+                   keep_margin_right_mm: float = 0.0,
+                   keep_margin_top_mm: float = 0.0,
+                   max_passes: int = 2):
+    xs = [p[0] for p in remnant]; ys = [p[1] for p in remnant]
+    x0, x1 = float(min(xs)), float(max(xs)); y0, y1 = float(min(ys)), float(max(ys))
+    W = int(math.ceil((x1 - x0) / grid_mm)); H = int(math.ceil((y1 - y0) / grid_mm))
+    keepR = int(round(max(0.0, keep_margin_right_mm) / grid_mm))
+    keepT = int(round(max(0.0, keep_margin_top_mm) / grid_mm))
+    W_eff = max(1, W - keepR); H_eff = max(1, H - keepT)
+    occ = np.zeros((H_eff, W_eff), dtype=bool)
 
-import numpy as np
+    def rot_poly(P, deg):
+        if not deg: return [(float(x), float(y)) for (x,y) in P]
+        th = math.radians(deg); ct, st = math.cos(th), math.sin(th)
+        return [(ct*x - st*y, st*x + ct*y) for (x,y) in P]
 
-def _poly_to_mask(poly_world, x_grid, y_grid):
-    """Rellena polígono en coordenadas MUNDIALES sobre la rejilla dada."""
-    import matplotlib.path as mpath
-    X, Y = np.meshgrid(x_grid, y_grid)
-    pts = np.vstack([X.ravel(), Y.ravel()]).T
-    path = mpath.Path(poly_world)
-    inside = path.contains_points(pts).reshape(X.shape)
-    return inside.astype(np.bool_)
+    def bbox(P):
+        xs=[p[0] for p in P]; ys=[p[1] for p in P]
+        return min(xs), min(ys), max(xs), max(ys)
 
-def raster_compact(remnant_poly, parts_polys, placements, grid_mm=0.5,
-                   keep_margin_right_mm=20.0, keep_margin_top_mm=20.0,
-                   max_passes=3):
-    """
-    Compacta por ráster en coordenadas MUNDIALES:
-    empuja piezas hacia -x y -y evitando solapes/salidas.
-    Protege canto derecho y superior (márgenes para reutilizar material).
-    """
+    # oversampling k×k por celda
+    def mask_from_poly(P, k=3):
+        xmin,ymin,xmax,ymax = bbox(P)
+        w = max(1, int(math.ceil((xmax - xmin)/grid_mm)))
+        h = max(1, int(math.ceil((ymax - ymin)/grid_mm)))
+        ux = (np.arange(w*k)+(0.5))/k*grid_mm + xmin
+        uy = (np.arange(h*k)+(0.5))/k*grid_mm + ymin
+        XX,YY = np.meshgrid(ux, uy)
+        pts = np.c_[XX.ravel(), YY.ravel()]
+        inside = _MPPath(P).contains_points(pts).reshape((h*k, w*k))
+        m = inside.reshape(h, k, w, k).any(axis=(1,3))
+        return m, xmin, ymin, w, h
 
-    # --- utilidades para leer/escribir fields en placements (dict/dataclass/namedtuple) ---
-    XN = {
-        "idx": ["idx", "i", "id", "index"],
-        "x":   ["x", "cx", "tx", "x_mm"],
-        "y":   ["y", "cy", "ty", "y_mm"],
-        "rot": ["rot", "theta", "angle", "angle_deg", "r"],
-    }
-    def _read_field(pl, key):
-        if isinstance(pl, dict):
-            for k in XN[key]:
-                if k in pl: return pl[k]
-            raise AttributeError(f"dict placement no tiene {key}")
-        for k in XN[key]:
-            v = getattr(pl, k, None)
-            if v is not None: return v
-        if hasattr(pl, "_asdict"):
-            d = pl._asdict()
-            for k in XN[key]:
-                if k in d: return d[k]
-        raise AttributeError(f"Placement no expone '{key}'")
-    def _field_name(pl, key):
-        if isinstance(pl, dict):
-            for k in XN[key]:
-                if k in pl: return k
-            return None
-        for k in XN[key]:
-            if hasattr(pl, k): return k
-        if hasattr(pl, "_fields"):
-            for k in XN[key]:
-                if k in pl._fields: return k
-        return None
+    pre = []
+    for pl in placements:
+        idx, rot, x_mm, y_mm = _pl_read(pl)
+        Prot = rot_poly(parts_norm[idx], rot)
+        m, xmin, ymin, mw, mh = mask_from_poly(Prot)
+        pre.append((idx, rot, x_mm, y_mm, m, xmin, ymin, mw, mh))
+    N = len(pre)
 
-    # --- rejilla mundial sobre el retazo ---
-    xs = [p[0] for p in remnant_poly]; ys = [p[1] for p in remnant_poly]
-    xmin, xmax = min(xs), max(xs)
-    ymin, ymax = min(ys), max(ys)
-    nx = max(2, int(np.ceil((xmax - xmin) / grid_mm)) + 1)
-    ny = max(2, int(np.ceil((ymax - ymin) / grid_mm)) + 1)
-    x_grid = np.linspace(xmin, xmax, nx)
-    y_grid = np.linspace(ymin, ymax, ny)
+    def clamp(i,j,mh,mw):
+        return max(0, min(i, H_eff-mh)), max(0, min(j, W_eff-mw))
 
-    rem_mask = _poly_to_mask(remnant_poly, x_grid, y_grid)
+    def ij_from_xy(x_mm, y_mm, xmin, ymin):
+        gx = (x_mm + xmin - x0) / grid_mm
+        gy = (y_mm + ymin - y0) / grid_mm
+        return int(math.floor(gy)), int(math.floor(gx))
 
-    # márgenes protegidos (derecha/superior)
-    keep_rx = int(np.ceil(keep_margin_right_mm / grid_mm))
-    keep_ry = int(np.ceil(keep_margin_top_mm   / grid_mm))
-    forbid = np.zeros_like(rem_mask, bool)
-    if keep_rx > 0:
-        forbid[:, -keep_rx:] = True          # columnas a la derecha
-    if keep_ry > 0:
-        forbid[-keep_ry:, :] = True          # filas de arriba (y máximo)
+    def collide(m, i, j):
+        if i<0 or j<0 or i+m.shape[0]>H_eff or j+m.shape[1]>W_eff: return True
+        sub = occ[i:i+m.shape[0], j:j+m.shape[1]]
+        return np.any(sub & m)
 
-    # transforma pieza -> máscara mundial con (x,y,rot) actuales
-    def mask_of_piece(idx, x, y, rot):
-        poly = parts_polys[idx]
-        if (abs(rot) % 360) == 0:
-            poly_r = poly
+    def paint(m, i, j, val=True):
+        di = min(m.shape[0], H_eff - i)
+        dj = min(m.shape[1], W_eff - j)
+        if di <= 0 or dj <= 0: return
+        m2 = m[:di, :dj]
+        sub = occ[i:i+di, j:j+dj]
+        if val:
+            occ[i:i+di, j:j+dj] = (sub | m2)
         else:
-            th = np.deg2rad(rot); ct, st = np.cos(th), np.sin(th)
-            poly_r = [(ct*px - st*py, st*px + ct*py) for (px,py) in poly]
-        poly_w = [(px + x, py + y) for (px,py) in poly_r]
-        return _poly_to_mask(poly_w, x_grid, y_grid)
+            sub[m2] = False
+            occ[i:i+di, j:j+dj] = sub
 
-    # estado editable (diccionarios simples)
-    P = [dict(idx=_read_field(pl,"idx"), x=_read_field(pl,"x"),
-              y=_read_field(pl,"y"), rot=_read_field(pl,"rot"))
-         for pl in placements]
+    IJ = [[0,0] for _ in range(N)]
+    placed = [False]*N
 
-    # precomputa máscaras actuales
-    masks = [mask_of_piece(p["idx"], p["x"], p["y"], p["rot"]) for p in P]
+    # inicializa ocupación (con búsqueda de hueco). si no cabe, no se pinta.
+    for k in range(N):
+        idx,rot,x,y,m,xmin,ymin,mw,mh = pre[k]
+        i0,j0 = clamp(*ij_from_xy(x,y,xmin,ymin), mh, mw)
+        if mw > W_eff or mh > H_eff:
+            IJ[k] = [i0, j0]; placed[k] = False
+            continue
+        ii, jj = i0, j0
+        if collide(m, ii, jj):
+            found = False
+            for ii in range(0, H_eff - mh + 1):
+                for jj in range(0, W_eff - mw + 1):
+                    if not collide(m, ii, jj):
+                        found = True; break
+                if found: break
+            if not found:
+                IJ[k] = [i0, j0]; placed[k] = False
+                continue
+        paint(m, ii, jj, True)
+        IJ[k] = [ii, jj]; placed[k] = True
 
-    def can_place(i, newx, newy):
-        m = mask_of_piece(P[i]["idx"], newx, newy, P[i]["rot"])
-        if m is None: return False
-        # salida del retazo o márgenes
-        if np.any(m & ~rem_mask): return False
-        if np.any(m &  forbid):   return False
-        # colisión con otros
-        for j in range(len(P)):
-            if j == i: continue
-            if np.any(m & masks[j]): return False
-        return True, m
+    order = [k for k in range(N) if placed[k]]
 
-    # pases: primero LEFT, luego DOWN, repetido
-    for _ in range(max_passes):
-        moved = False
-        # LEFT: ordenar por x para asentar de izq a der
-        order = sorted(range(len(P)), key=lambda i: P[i]["x"])
-        for i in order:
-            while True:
-                candx = P[i]["x"] - grid_mm
-                ok = can_place(i, candx, P[i]["y"])
-                if ok is True or (isinstance(ok, tuple) and ok[0] is True):
-                    P[i]["x"] = candx
-                    masks[i] = ok[1]
-                    moved = True
-                else:
-                    break
-        # DOWN: ordenar por y
-        order = sorted(range(len(P)), key=lambda i: P[i]["y"])
-        for i in order:
-            while True:
-                candy = P[i]["y"] - grid_mm
-                ok = can_place(i, P[i]["x"], candy)
-                if ok is True or (isinstance(ok, tuple) and ok[0] is True):
-                    P[i]["y"] = candy
-                    masks[i] = ok[1]
-                    moved = True
-                else:
-                    break
-        if not moved:
-            break
+    for _ in range(max(1, int(max_passes))):
+        for k in sorted(order, key=lambda t: IJ[t][1]):  # izquierda
+            idx,rot,_,_,m,xmin,ymin,mw,mh = pre[k]; i,j = IJ[k]
+            paint(m, i, j, False)
+            while j>0 and not collide(m, i, j-1): j -= 1
+            paint(m, i, j, True); IJ[k] = [i, j]
+        for k in sorted(order, key=lambda t: IJ[t][0]):  # abajo
+            idx,rot,_,_,m,xmin,ymin,mw,mh = pre[k]; i,j = IJ[k]
+            paint(m, i, j, False)
+            while i>0 and not collide(m, i-1, j): i -= 1
+            paint(m, i, j, True); IJ[k] = [i, j]
 
-    # devuelve con el MISMO tipo de entrada
-    sample = placements[0]
     out = []
-    if isinstance(sample, dict):
-        for i,p in enumerate(P):
-            q = dict(placements[i])
-            q[_field_name(sample,"x") or "x"] = p["x"]
-            q[_field_name(sample,"y") or "y"] = p["y"]
-            out.append(q)
-    elif hasattr(sample, "__dataclass_fields__"):
-        import dataclasses as _dc
-        xname = _field_name(sample, "x") or "x"
-        yname = _field_name(sample, "y") or "y"
-        for i,p in enumerate(P):
-            out.append(_dc.replace(placements[i], **{xname:p["x"], yname:p["y"]}))
-    elif hasattr(sample, "_replace") and hasattr(sample, "_fields"):
-        xname = _field_name(sample, "x") or "x"
-        yname = _field_name(sample, "y") or "y"
-        for i,p in enumerate(P):
-            out.append(placements[i]._replace(**{xname:p["x"], yname:p["y"]}))
-    else:
-        for i,p in enumerate(P):
-            out.append(dict(idx=p["idx"], x=p["x"], y=p["y"], rot=p["rot"]))
+    for k in range(N):
+        idx, rot, x_old, y_old, m, xmin, ymin, mw, mh = pre[k]
+        if placed[k]:
+            x_min_world = x0 + IJ[k][1]*grid_mm
+            y_min_world = y0 + IJ[k][0]*grid_mm
+            x_mm = x_min_world - xmin
+            y_mm = y_min_world - ymin
+        else:
+            x_mm, y_mm = x_old, y_old
+        sample = placements[k]
+        out.append(_pl_make_like(sample, x_mm, y_mm))
     return out
